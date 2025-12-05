@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Author Co-Authorship Network</title>
+    <script src="https://d3js.org/d3.v7.min.js"></script>
+    <style>
+        body { margin:0; font-family:system-ui, sans-serif; background:#f5f5f5; }
+        header { padding:12px 20px; background:#fff; box-shadow:0 1px 3px rgba(0,0,0,.1);}
+        h1 { margin:0; font-size:1.6rem; }
+        h2 { margin:2px 0 0; font-size:1rem; color:#666; }
+
+        .content { display:flex; gap:12px; padding:12px 20px; box-sizing:border-box; }
+        .controls { width:240px; background:#fff; border-radius:10px; padding:12px; font-size:.85rem;
+            box-shadow:0 1px 4px rgba(0,0,0,.15); }
+        .controls h3 { margin:0 0 6px; font-size:.95rem; }
+        .group { margin-bottom:10px; }
+        .label-row { display:flex; justify-content:space-between; font-size:.8rem; }
+        .value { font-weight:600; }
+
+        .legend-title { font-weight:600; margin:4px 0; }
+        .legend-item { display:flex; align-items:center; gap:6px; font-size:.8rem; }
+        .swatch { width:12px; height:12px; border-radius:50%; border:1px solid #ccc; }
+
+        .viz { flex:1; background:#fff; border-radius:10px; box-shadow:0 1px 4px rgba(0,0,0,.15); position:relative; }
+        #chart { width:100%; height:650px; }
+        svg { width:100%; height:100%; }
+
+        .link { stroke:#aaa; stroke-opacity:.4; }
+        .node { stroke:#fff; stroke-width:1px; cursor:pointer; }
+
+        .tooltip {
+            position:absolute; pointer-events:none; background:#fff; border:1px solid #ccc;
+            box-shadow:0 2px 6px rgba(0,0,0,.2); border-radius:6px; padding:6px 8px;
+            font-size:.8rem; display:none; max-width:240px; z-index:10;
+        }
+        .tooltip strong { display:block; margin-bottom:2px; }
+        .meta { margin-top:2px; }
+        .meta span { font-weight:600; }
+
+        @media (max-width:900px){
+            .content { flex-direction:column; }
+            .controls { width:100%; }
+            #chart { height:500px; }
+        }
+    </style>
+</head>
+<body>
+<header>
+    <h1>Author Co-Authorship Network</h1>
+    <h2>Force Layout Visualization (D3.js)</h2>
+</header>
+
+<div class="content">
+    <aside class="controls">
+        <h3>Force Controls</h3>
+
+        <div class="group">
+            <div class="label-row">
+                <span>Charge strength</span><span class="value" id="chargeVal">-80</span>
+            </div>
+            <input type="range" id="charge" min="-300" max="0" step="10" value="-80">
+        </div>
+
+        <div class="group">
+            <div class="label-row">
+                <span>Collision radius factor</span><span class="value" id="collideVal">1.4</span>
+            </div>
+            <input type="range" id="collide" min="1" max="3" step="0.1" value="1.4">
+        </div>
+
+        <div class="group">
+            <div class="label-row">
+                <span>Link strength</span><span class="value" id="linkVal">0.40</span>
+            </div>
+            <input type="range" id="linkStr" min="0" max="1" step="0.05" value="0.4">
+        </div>
+
+        <div class="group">
+            <div class="legend-title">Node color = Affiliation country</div>
+            <div id="legend"></div>
+            <div class="legend-item">
+                <div class="swatch" style="background:#A9A9A9;"></div><span>Other countries</span>
+            </div>
+        </div>
+
+        <div style="font-size:.75rem; color:#555;">
+            • Hover a node: only authors with the same affiliation country stay opaque.<br>
+            • Click a node: show author details.<br>
+            • Scroll/drag in the graph area to zoom and pan.
+        </div>
+    </aside>
+
+    <main class="viz">
+        <div id="chart"></div>
+        <div id="tooltip" class="tooltip"></div>
+    </main>
+</div>
+
+<script>
+    const csvFile = "data/data_scopus.csv";
+
+    const tooltip = d3.select("#tooltip");
+    const chartDiv = document.getElementById("chart");
+    const width = chartDiv.clientWidth || 900;
+    const height = chartDiv.clientHeight || 650;
+
+    const svg = d3.select("#chart").append("svg")
+        .attr("viewBox", [0,0,width,height])
+        .attr("preserveAspectRatio","xMidYMid meet");
+
+    const graphLayer = svg.append("g");
+    const linkLayer  = graphLayer.append("g");
+    const nodeLayer  = graphLayer.append("g");
+
+    svg.call(
+        d3.zoom()
+            .scaleExtent([0.3, 5])
+            .on("zoom", (event) => {
+                graphLayer.attr("transform", event.transform);
+            })
+    );
+
+    let simulation, chargeForce, collideForce, linkForce, radiusScale;
+    let nodeSel, linkSel, topCountries, color;
+
+    function canonAuthor(name){
+        if(!name) return null;
+        let parts = name.replace(/\./g,"").trim().split(/\s+/);
+        if(!parts.length) return null;
+        let surname = parts[0].toLowerCase();
+        let initials = parts.slice(1).map(p=>p[0]).join("").toLowerCase();
+        return surname+" "+initials;
+    }
+    function canonAff(chunk){
+        if(!chunk) return null;
+        let parts = chunk.split(",");
+        if(parts.length<2) return null;
+        let surname = parts[0].trim().replace(/\./g,"").toLowerCase();
+        let givens = parts[1].trim().replace(/\./g,"");
+        let initials = givens.split(/\s+/).map(p=>p[0]).join("").toLowerCase();
+        return surname+" "+initials;
+    }
+    function parseAff(chunk){
+        if(!chunk) return {country:"Other", affiliation:"Unknown"};
+        let parts = chunk.split(",");
+        if(parts.length<3){
+            return {
+                affiliation: parts.slice(0,parts.length-1).join(",").trim() || "Unknown",
+                country: (parts[parts.length-1]||"Other").trim()
+            };
+        }
+        return {
+            affiliation: parts.slice(2,parts.length-1).join(",").trim() || "Unknown",
+            country: (parts[parts.length-1]||"Other").trim()
+        };
+    }
+
+    d3.csv(csvFile).then(rows=>{
+        rows = rows.filter(d =>
+            d.Year && d.Authors && d.Authors.trim() &&
+            d["Authors with affiliations"] && d["Authors with affiliations"].trim()
+        );
+
+        const nodesById = new Map();
+        const links = [];
+
+        rows.forEach(r=>{
+            const authorNames = r.Authors.split(",").map(a=>a.trim()).filter(Boolean);
+            const affChunks = r["Authors with affiliations"].split(";").map(a=>a.trim()).filter(Boolean);
+
+            const affMap = new Map();
+            affChunks.forEach(ch=>{
+                const c = canonAff(ch); if(!c) return;
+                affMap.set(c, parseAff(ch));
+            });
+
+            const authCanon = [];
+            authorNames.forEach(n=>{
+                const c = canonAuthor(n); if(!c) return;
+                let info = affMap.get(c);
+                if(!nodesById.has(c)){
+                    nodesById.set(c,{
+                        id:c,
+                        name:n,
+                        country: info?info.country:"Other",
+                        affiliation: info?info.affiliation:"Unknown",
+                        degree:0
+                    });
+                }else if(info){
+                    const node = nodesById.get(c);
+                    if(node.country==="Other" || node.affiliation==="Unknown"){
+                        node.country = info.country;
+                        node.affiliation = info.affiliation;
+                    }
+                }
+                authCanon.push(c);
+            });
+
+            for(let i=0;i<authCanon.length;i++){
+                for(let j=i+1;j<authCanon.length;j++){
+                    links.push({source:authCanon[i], target:authCanon[j]});
+                }
+            }
+        });
+
+        const nodes = Array.from(nodesById.values());
+
+        const degCount = new Map();
+        links.forEach(l=>{
+            degCount.set(l.source,(degCount.get(l.source)||0)+1);
+            degCount.set(l.target,(degCount.get(l.target)||0)+1);
+        });
+        nodes.forEach(n=> n.degree = degCount.get(n.id)||0 );
+
+        const countryCounts = d3.rollup(nodes,v=>v.length,d=>d.country||"Other");
+        topCountries = Array.from(countryCounts.entries())
+            .filter(([c])=>c && c!=="Other")
+            .sort((a,b)=>d3.descending(a[1],b[1]))
+            .slice(0,10)
+            .map(d=>d[0]);
+
+        color = d3.scaleOrdinal().domain(topCountries).range(d3.schemeTableau10);
+
+        const legend = d3.select("#legend");
+        legend.selectAll(".legend-item")
+            .data(topCountries)
+            .enter().append("div").attr("class","legend-item")
+            .html(d=>`<div class="swatch" style="background:${color(d)};"></div><span>${d}</span>`);
+
+        const degExtent = d3.extent(nodes,d=>d.degree||1);
+        const dom = degExtent[0]===degExtent[1] ? [0,degExtent[1]||1] : degExtent;
+        radiusScale = d3.scaleSqrt().domain(dom).range([3,12]);
+
+        const initCharge = -80, initCollideF = 1.4, initLinkStr = 0.4;
+        chargeForce = d3.forceManyBody().strength(initCharge);
+        collideForce = d3.forceCollide(d=>radiusScale(d.degree||1)*initCollideF);
+        linkForce = d3.forceLink(links).id(d=>d.id).distance(40).strength(initLinkStr);
+
+        simulation = d3.forceSimulation(nodes)
+            .force("link", linkForce)
+            .force("charge", chargeForce)
+            .force("center", d3.forceCenter(width/2, height/2))
+            .force("x", d3.forceX(width/2).strength(0.03))
+            .force("y", d3.forceY(height/2).strength(0.03))
+            .force("collide", collideForce);
+
+        linkSel = linkLayer.selectAll("line")
+            .data(links).enter().append("line")
+            .attr("class","link").attr("stroke-width",0.7);
+
+        nodeSel = nodeLayer.selectAll("circle")
+            .data(nodes).enter().append("circle")
+            .attr("class","node")
+            .attr("r",d=>radiusScale(d.degree||1))
+            .attr("fill",d=> topCountries.includes(d.country) ? color(d.country) : "#A9A9A9");
+
+        const drag = d3.drag()
+            .on("start",(ev,d)=>{ if(!ev.active) simulation.alphaTarget(0.3).restart(); d.fx=d.x; d.fy=d.y; })
+            .on("drag",(ev,d)=>{ d.fx=ev.x; d.fy=ev.y; })
+            .on("end",(ev,d)=>{ if(!ev.active) simulation.alphaTarget(0); d.fx=null; d.fy=null; });
+
+        nodeSel.call(drag);
+
+        nodeSel.on("mouseover",(ev,d)=>{
+            const c = d.country;
+            nodeSel.attr("opacity",n=> n.country===c ? 1 : 0.2);
+            linkSel.attr("stroke-opacity",l=>{
+                const sc = l.source.country, tc = l.target.country;
+                return (sc===c && tc===c) ? 0.7 : 0.1;
+            });
+        }).on("mouseout",()=>{
+            nodeSel.attr("opacity",1);
+            linkSel.attr("stroke-opacity",0.4);
+        });
+
+        nodeSel.on("click",(ev,d)=>{
+            const [mx,my] = d3.pointer(ev, chartDiv);
+            const tw = 240, th = 120;
+            let left = mx+10, top = my+10;
+            if(left+tw>width) left = mx-tw-10;
+            if(top+th>height) top = my-th-10;
+
+            tooltip.style("left",left+"px").style("top",top+"px").style("display","block")
+                .html(`
+          <strong>${d.name}</strong>
+          <div class="meta"><span>Country:</span> ${d.country||"Unknown"}</div>
+          <div class="meta"><span>Affiliation:</span> ${d.affiliation||"Unknown"}</div>
+          <div class="meta"><span>Degree:</span> ${d.degree}</div>
+        `);
+            ev.stopPropagation();
+        });
+
+        svg.on("click",()=> tooltip.style("display","none"));
+
+        simulation.on("tick",()=>{
+            linkSel
+                .attr("x1",d=>d.source.x).attr("y1",d=>d.source.y)
+                .attr("x2",d=>d.target.x).attr("y2",d=>d.target.y);
+
+            nodeSel
+                .attr("cx",d=>d.x)
+                .attr("cy",d=>d.y);
+        });
+    });
+
+    const chargeSlider  = document.getElementById("charge");
+    const collideSlider = document.getElementById("collide");
+    const linkSlider    = document.getElementById("linkStr");
+
+    chargeSlider.oninput = function(){
+        document.getElementById("chargeVal").textContent = this.value;
+        if(chargeForce && simulation){
+            chargeForce.strength(+this.value);
+            simulation.alpha(1).restart();
+        }
+    };
+    collideSlider.oninput = function(){
+        const v = +this.value;
+        document.getElementById("collideVal").textContent = v.toFixed(1);
+        if(collideForce && simulation && radiusScale){
+            collideForce.radius(d=>radiusScale(d.degree||1)*v);
+            simulation.alpha(1).restart();
+        }
+    };
+    linkSlider.oninput = function(){
+        const v = +this.value;
+        document.getElementById("linkVal").textContent = v.toFixed(2);
+        if(linkForce && simulation){
+            linkForce.strength(v);
+            simulation.alpha(1).restart();
+        }
+    };
+</script>
+</body>
+</html>
